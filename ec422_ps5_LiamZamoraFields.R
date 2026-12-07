@@ -275,3 +275,120 @@ elec_accuracy(elec_fc2)
 #It significantly improves both models, and now the quadratic is superior. 
 #This shows that picking the right features is more important than the model choice itself.
 
+
+#-----------------------------------------------------
+#Part 4
+#-----------------------------------------------------
+#4.1
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+
+#4.2
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+
+set.seed(422)
+rec_fc_3 <-readRDS("results/rec_fc_3.rds")
+#rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- readRDS("results/rec_fc_12.rds")
+#rec_fc_12 <- rec_race(12)
+
+#saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+#saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+#4.3
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest, names_to = "Model", values_to = "p") |>
+    group_by(Model) |>
+    summarise(Brier = mean((y - p)^2),
+              AUC = as.numeric(auc(y, p, quiet = TRUE)))
+}
+score(rec_fc_3)
+score(rec_fc_12)
+
+#4.3a
+
+#For a horizon of 3, logit_unemp is the best model.
+#For a horizon of 12, logit_term is the best model.
+
+#Neither model beats both benchmarks at both horizons. 
+
+#Term spread is the best indicator for if there will be a recession in a year from a date, 
+#but not for 3 months out, as the effects are too slow. 3 month change in employment gives
+#a better signal at 3 months out, makes sense as decreasing employment is what causes recessions.
+
+#4.3b
+#The forest is inferior to one of the logit models at both horizons. There are a small number
+#of observed recessions, so the forest cannot properly find the patterns in the data.
+
+
+#4.4a
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+
+#The forecast probability generally rises during a recession, not before. This will make it 
+#difficult to react to a recession before it happens. Because a recession is at least 2 periods
+#of negative growth, it could inform that you are in a recession before it can be measured.
+
+#4.4b
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+#They're not very well calibrated. In the first bin forecasts are too high, pretty solid 
+#in the second bin, too low in the third bin, and too high in the last.
+
+
+#4.4c
+
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+# The model predicts 49.1% of all recessions correctly. It incorrectly predicts a recession 5% 
+#of the time. If a missed recession is more costly than a false alarm, they should lower the 
+#decision threshold as the model will classify more months as recessions, therefore catching more.
+
